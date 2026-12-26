@@ -54,6 +54,15 @@ All notable changes to DockSec are documented in this file.
 
 ### Fixed
 
+- **`docksec --compose` now reports Dockerfile findings for services that have
+  only `build:`.** These services ran Hadolint alone and kept its output as text,
+  so no Dockerfile finding reached `--json`, SARIF, the reports, the score or
+  `--fail-on`, and Trivy's Dockerfile checks did not run. They now get the same
+  findings as a single-file scan, tagged with the service name. A service is
+  listed as "could not be scanned" only when a scanner could not run, no longer
+  when its Dockerfile has a finding, so such a run exits 1 or 0 by `--fail-on`
+  instead of 3. (#345)
+
 - **`docksec --compose` now honours `--offline` for every service.** Per-service
   scans ignored `--offline`, so Trivy updated its database and images missing
   locally were pulled. Services whose image is not available locally are now

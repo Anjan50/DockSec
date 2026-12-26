@@ -413,6 +413,7 @@ class ComposeOrchestrator:
         image_outputs = []
         all_success = True
         failed_services = []
+        dockerfile_errors = []
         
         for service_name, config in services.items():
             if not isinstance(config, dict):
@@ -455,18 +456,7 @@ class ComposeOrchestrator:
                 # Disable cache for service scans to ensure fresh results?
                 # service_scanner.use_cache = False
                 
-                if dockerfile_path and not image_name:
-                    # Only dockerfile
-                    df_success, df_output = service_scanner.scan_dockerfile()
-                    if not df_success:
-                        all_success = False
-                        failed_services.append({
-                            "service": service_name,
-                            "reason": "Dockerfile scan failed"
-                        })
-                    if df_output:
-                        dockerfile_outputs.append(f"--- Service: {service_name} ---\n{df_output}")
-                elif image_name and not dockerfile_path:
+                if image_name and not dockerfile_path:
                     # Only image
                     res = service_scanner.run_image_only_scan(severity)
                     if not res['image_scan']['success']:
@@ -483,22 +473,31 @@ class ComposeOrchestrator:
                             f['Target'] = f"{service_name} ({f.get('Target', '')})"
                         all_findings.extend(res['json_data'])
                 else:
-                    # Both
+                    # A Dockerfile, with or without an image. run_full_scan
+                    # skips the image part when there is no image, so a
+                    # service with only `build:` gets the same Hadolint and
+                    # Trivy findings as a single-file scan.
                     res = service_scanner.run_full_scan(severity)
                     if not res['dockerfile_scan']['success'] or not res['image_scan']['success']:
                         all_success = False
 
-                        if not res['dockerfile_scan']['success']:
-                            failed_services.append({
-                                "service": service_name,
-                                "reason": "Dockerfile scan failed"
-                            })
+                    # `dockerfile_scan.success` means "no issues found". A
+                    # service fails only when a scanner could not run.
+                    scan_errors = res.get('dockerfile_scan_errors') or []
+                    if scan_errors:
+                        dockerfile_errors.extend(
+                            f"{service_name}: {error}" for error in scan_errors
+                        )
+                        failed_services.append({
+                            "service": service_name,
+                            "reason": "Dockerfile scan failed"
+                        })
 
-                        if not res['image_scan']['success']:
-                            failed_services.append({
-                                "service": service_name,
-                                "reason": "Image scan failed"
-                            })
+                    if not res['image_scan']['success']:
+                        failed_services.append({
+                            "service": service_name,
+                            "reason": "Image scan failed"
+                        })
 
                     if res['dockerfile_scan'].get('output') and not res['dockerfile_scan'].get('skipped'):
                         dockerfile_outputs.append(f"--- Service: {service_name} ---\n{res['dockerfile_scan']['output']}") # type: ignore
@@ -529,6 +528,7 @@ class ComposeOrchestrator:
                 'skipped': not bool(image_outputs)
             },
             'json_data': all_findings,
+            'dockerfile_scan_errors': dockerfile_errors,
             'timestamp': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             'image_name': "Multiple Services",
             'dockerfile_path': self.compose_path,

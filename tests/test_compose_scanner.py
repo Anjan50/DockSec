@@ -1,3 +1,4 @@
+import copy
 import re
 from pathlib import Path
 
@@ -289,3 +290,153 @@ def test_compose_offline_never_pulls_missing_images(valid_compose_file, mocker):
     reasons = {entry['service']: entry['reason'] for entry in results['failed_services']}
     assert set(reasons) == {'web', 'db'}
     assert all('--offline forbids pulling' in r for r in reasons.values())
+
+
+# Services with a Dockerfile: what Hadolint and Trivy report for the two cases
+# of issue #345, in the shape docksec.findings returns.
+
+def _dockerfile_finding(rule_id, severity, line=None, source="trivy-config"):
+    return {
+        "VulnerabilityID": rule_id,
+        "Target": "Dockerfile",
+        "PkgName": "dockerfile",
+        "InstalledVersion": "N/A",
+        "FixedVersion": None,
+        "Severity": severity,
+        "Title": rule_id,
+        "Description": "",
+        "Status": "affected",
+        "CVSS": None,
+        "PrimaryURL": "",
+        "Remediation": "",
+        "Line": line,
+        "Source": source,
+    }
+
+
+ROOT_USER = _dockerfile_finding("DS002", "HIGH")
+NO_HEALTHCHECK = _dockerfile_finding("DS026", "LOW")
+UNPINNED_PIP = _dockerfile_finding("DL3013", "MEDIUM", line=2, source="hadolint")
+
+
+@pytest.fixture
+def build_only_compose_file(tmp_path, monkeypatch):
+    """A compose file whose only service has `build:` and no `image:`."""
+    (tmp_path / "Dockerfile").write_text(
+        'FROM python:3.12-slim\nCOPY . /app\nCMD ["python", "/app/main.py"]\n'
+    )
+    compose_path = tmp_path / "docker-compose.yml"
+    compose_path.write_text("services:\n  web:\n    build: .\n")
+    monkeypatch.chdir(tmp_path)
+    return str(compose_path)
+
+
+def _mock_dockerfile_scanners(mocker, hadolint, trivy):
+    """Stand in for the two scanners; each value is ``(ok, findings, error)``.
+
+    The tools themselves are reported as installed, so the tests need none.
+    """
+    mocker.patch(
+        "docksec.docker_scanner.DockerSecurityScanner._check_tools", return_value=[]
+    )
+    # Copies: the orchestrator writes the service name into each finding.
+    mocker.patch("docksec.findings.run_hadolint", return_value=copy.deepcopy(hadolint))
+    mocker.patch("docksec.findings.run_trivy_config", return_value=copy.deepcopy(trivy))
+
+
+def _dockerfile_findings(results):
+    return {
+        (f["VulnerabilityID"], f["Severity"], f["Target"])
+        for f in results["json_data"]
+        if f.get("PkgName") == "dockerfile"
+    }
+
+
+def test_build_only_service_reports_its_dockerfile_findings(
+    build_only_compose_file, mocker
+):
+    """Hadolint accepts the Dockerfile, Trivy reports that it runs as root."""
+    _mock_dockerfile_scanners(
+        mocker,
+        hadolint=(True, [], None),
+        trivy=(True, [ROOT_USER, NO_HEALTHCHECK], None),
+    )
+
+    results = ComposeOrchestrator(build_only_compose_file, scan_only=True).run_full_scan()
+
+    assert _dockerfile_findings(results) == {
+        ("DS002", "HIGH", "web (Dockerfile)"),
+        ("DS026", "LOW", "web (Dockerfile)"),
+    }
+    assert results["failed_services"] == []
+    assert results["dockerfile_scan_errors"] == []
+    assert results["dockerfile_scan"]["skipped"] is False
+    assert "2 Dockerfile issue(s)" in results["dockerfile_scan"]["output"]
+
+
+def test_dockerfile_findings_do_not_fail_the_service(build_only_compose_file, mocker):
+    """A lint warning is a finding. It is not a service that could not be scanned."""
+    _mock_dockerfile_scanners(
+        mocker,
+        hadolint=(True, [UNPINNED_PIP], None),
+        trivy=(True, [ROOT_USER, NO_HEALTHCHECK], None),
+    )
+
+    results = ComposeOrchestrator(build_only_compose_file, scan_only=True).run_full_scan()
+
+    assert results["failed_services"] == []
+    assert _dockerfile_findings(results) == {
+        ("DS002", "HIGH", "web (Dockerfile)"),
+        ("DL3013", "MEDIUM", "web (Dockerfile)"),
+        ("DS026", "LOW", "web (Dockerfile)"),
+    }
+
+
+def test_service_fails_when_a_dockerfile_scanner_cannot_run(
+    build_only_compose_file, mocker
+):
+    """The findings of the scanner that ran are kept, and the gap is reported."""
+    _mock_dockerfile_scanners(
+        mocker,
+        hadolint=(False, [], "Hadolint not found in PATH"),
+        trivy=(True, [ROOT_USER], None),
+    )
+
+    results = ComposeOrchestrator(build_only_compose_file, scan_only=True).run_full_scan()
+
+    assert results["failed_services"] == [
+        {"service": "web", "reason": "Dockerfile scan failed"}
+    ]
+    assert results["dockerfile_scan_errors"] == ["web: Hadolint not found in PATH"]
+    assert _dockerfile_findings(results) == {("DS002", "HIGH", "web (Dockerfile)")}
+
+
+def test_service_with_build_and_image_does_not_fail_on_findings(
+    build_only_compose_file, mocker
+):
+    """`build:` with `image:` took the full scan already, but one finding failed it."""
+    Path(build_only_compose_file).write_text(
+        "services:\n  web:\n    build: .\n    image: example/web:1.0\n"
+    )
+    scanner = mocker.patch("docksec.compose_scanner.DockerSecurityScanner")
+    scanner.return_value.run_full_scan.return_value = {
+        # `success` is "no issues found": False here, with a scan that ran.
+        "dockerfile_scan": {"success": False, "output": "1 Dockerfile issue(s)"},
+        "dockerfile_scan_errors": [],
+        "image_scan": {"success": True, "output": "No vulnerabilities found"},
+        "json_data": [copy.deepcopy(UNPINNED_PIP)],
+    }
+
+    results = ComposeOrchestrator(build_only_compose_file, scan_only=True).run_full_scan()
+
+    assert results["failed_services"] == []
+    assert _dockerfile_findings(results) == {
+        ("DL3013", "MEDIUM", "web (Dockerfile)")
+    }
+
+
+def test_old_hadolint_only_scan_is_gone():
+    """Nothing may go back to the scan that returned text and no findings."""
+    from docksec.docker_scanner import DockerSecurityScanner
+
+    assert not hasattr(DockerSecurityScanner, "scan_dockerfile")
